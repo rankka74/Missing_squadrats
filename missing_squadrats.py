@@ -9,11 +9,21 @@ import sys
 import os
 import time
 import math
-from shapely.geometry import Point, Polygon, LineString, MultiLineString, MultiPoint
+import re
+import numpy
+import shapely
+from shapely.geometry import Polygon
 import datetime
 from pathlib import Path
 import shutil
 import subprocess
+
+# mkgmap and splitter run fine with a small heap; without a limit Java grows
+# towards a quarter of the machine's memory.
+JAVA_HEAP = "-Xmx256m"
+
+# Maps with more nodes than this are split into several mkgmap tiles.
+MAX_TILE_NODES = 800000
 
 # https://wiki.openstreetmap.org/wiki/Slippy_map_tilenames
 def deg2num(lat_deg, lon_deg, zoom):
@@ -41,97 +51,129 @@ def readKmlFile(kmlFilePath):
       data = data.split("<name>squadrats</name>")[1].split("<name>squadratinhos</name>")[0].splitlines()
   return data
 
-def createGridPoints(gridNW, gridSE, zoom):
-  gridPoints = []
-  for x in range(gridNW[0], gridSE[0], 1): # lat, xtile, row, index 0, ~60
-    for y in range(gridNW[1], gridSE[1], 1): # lon, ytile, col, index 1, ~25
-      lat, lon = num2deg(x + 0.5, y - 0.5, zoom)
-      gridPoints.append((lat, lon))
-  gridPoints = MultiPoint(gridPoints)
-  return gridPoints
+def gridAxes(gridNW, gridSE, zoom):
+  # Squares are columns x = gridNW[0] .. gridSE[0] - 1 and rows
+  # y = gridNW[1] - 1 .. gridSE[1] - 2 (the row offset matches the original
+  # MultiPoint implementation, which used tile centres at y - 0.5).
+  # Returns the square edge coordinates and the square centre coordinates.
+  cols = range(gridNW[0], gridSE[0])
+  rows = range(gridNW[1] - 1, gridSE[1] - 1)
+  lonEdges = [num2deg(x, 0, zoom)[1] for x in range(cols.start, cols.stop + 1)]
+  latEdges = [num2deg(0, y, zoom)[0] for y in range(rows.start, rows.stop + 1)] # north to south
+  lonCenters = numpy.array([num2deg(x + 0.5, 0, zoom)[1] for x in cols])
+  latCenters = numpy.array([num2deg(0, y + 0.5, zoom)[0] for y in rows])
+  return lonEdges, latEdges, lonCenters, latCenters
 
-def processGrid(data, gridPoints):
-  crossing = 0
+def parseCoordinates(text):
+  # "lon,lat lon,lat ..." -> [(lon, lat), ...]
+  coords = []
+  for pair in text.split():
+    values = pair.split(",")
+    coords.append((float(values[0]), float(values[1])))
+  return coords
+
+def readPolygons(data):
+  # Yields (exterior, holes) of every visited area polygon in the kml data.
   data = data[0].split("<MultiGeometry>")[1].split("</MultiGeometry>")[0] # Crop the data
-  polygonList = data.split("</Polygon><Polygon>") # Split data into polygons
-  for x in polygonList:
-    boundaryCoords = []
-    interior = []
-    exterior = []
-    outerBoundaryIsList = x.split("<outerBoundaryIs>") # Split polygon into outer boundaries (exteriors)
-    for y in outerBoundaryIsList[1:]:
-      y = y.split("<coordinates>")[1].split("</coordinates>")[0] # Crop the outer boundary 
-      wayLength = y.count(" ") + 1
-      y = y.replace(" ",",").split(",")
-# https://www.kubeblogs.com/how-to-process-kml-files-with-pythons-shapely-library-for-detecting-geo-boundaries/
-      for z in range(wayLength): # Iterate the coordinates
-        lat_deg = float(y[z*2+1])
-        lon_deg = float(y[z*2])
-        boundaryCoords.append((lat_deg, lon_deg))
-        if SElat < lat_deg:
-          if NWlat > lat_deg:
-            if NWlon < lon_deg:
-              if SElon > lon_deg:
-                crossing = 1
-    exterior = boundaryCoords
-    innerBoundaryIsList = x.split("<innerBoundaryIs>")
-    for y in innerBoundaryIsList[1:]:
-      boundaryCoords = []
-      y = y.split("<coordinates>")[1].split("</coordinates>")[0]
-      wayLength = y.count(" ") + 1
-      y = y.replace(" ",",").split(",")
-      for z in range(wayLength):
-        lat_deg = float(y[z*2+1])
-        lon_deg = float(y[z*2])
-        boundaryCoords.append((lat_deg, lon_deg))
-        if SElat < lat_deg:
-          if NWlat > lat_deg:
-            if NWlon < lon_deg:
-              if SElon > lon_deg:
-                crossing = 1
-      interior.append(boundaryCoords)
-    if crossing == 1:
-      gridPoints = gridPoints - Polygon(exterior, holes = interior)
-      crossing = 0
-  crossing = 0
-  return gridPoints
+  for polygonText in data.split("</Polygon><Polygon>"): # Split data into polygons
+    outer = polygonText.split("<outerBoundaryIs>")
+    if len(outer) < 2:
+      continue
+    exterior = parseCoordinates(outer[1].split("<coordinates>")[1].split("</coordinates>")[0])
+    holes = [parseCoordinates(part.split("<coordinates>")[1].split("</coordinates>")[0])
+             for part in polygonText.split("<innerBoundaryIs>")[1:]]
+    yield exterior, holes
 
-def points2lines(tilePoints, nodeID, wayID):
-  for x in tilePoints.geoms:
-    lat_deg = x.xy[0][0] # lat, xtile, row, index 0, ~60
-    lon_deg = x.xy[1][0] # lon, ytile, col, index 1, ~25
-    xtile, ytile = deg2num(lat_deg, lon_deg, zoom)
-    tileCoordinatesNW = num2deg(xtile, ytile, zoom)
-    tileCoordinatesSE = num2deg(xtile + 1, ytile + 1, zoom)
-    nodes.append((nodeID, tileCoordinatesNW[0], tileCoordinatesNW[1]))
-    nodeID -= 1
-    nodes.append((nodeID, tileCoordinatesSE[0], tileCoordinatesNW[1]))
-    nodeID -= 1
-    nodes.append((nodeID, tileCoordinatesSE[0], tileCoordinatesSE[1]))
-    nodeID -= 1
-    nodes.append((nodeID, tileCoordinatesNW[0], tileCoordinatesSE[1]))
-    nodeID -= 1
-    ways.append((wayID, nodeID + 4, nodeID + 3, nodeID + 2, nodeID + 1, nodeID + 4))
-    wayID -= 1
-  nodes.sort(reverse=False)
-  return nodes, ways
+def markVisited(polygons, lonCenters, latCenters):
+  # One flag per square (rows north to south, columns west to east). A square
+  # is visited when its centre is inside or on the edge of a visited polygon.
+  # Each polygon is only tested against the squares inside its bounding box.
+  visited = numpy.zeros((len(latCenters), len(lonCenters)), dtype=bool)
+  latAscending = latCenters[::-1]
+  rowCount = len(latCenters)
+  for exterior, holes in polygons:
+    if len(exterior) < 3:
+      continue
+    lons = [c[0] for c in exterior]
+    lats = [c[1] for c in exterior]
+    c0 = numpy.searchsorted(lonCenters, min(lons), side="left")
+    c1 = numpy.searchsorted(lonCenters, max(lons), side="right")
+    r0 = rowCount - numpy.searchsorted(latAscending, max(lats), side="right")
+    r1 = rowCount - numpy.searchsorted(latAscending, min(lats), side="left")
+    if c0 >= c1 or r0 >= r1:
+      continue
+    polygon = Polygon(exterior, holes=holes)
+    shapely.prepare(polygon)
+    lonGrid, latGrid = numpy.meshgrid(lonCenters[c0:c1], latCenters[r0:r1])
+    visited[r0:r1, c0:c1] |= shapely.intersects_xy(polygon, lonGrid, latGrid)
+  return visited
 
-def shapely2osm(nodes, ways, zoom):
-  with open("newsquadrats.osm", "w") as f:
+def runs(edges):
+  # For each row of a boolean array, the [start, end) column ranges of
+  # consecutive True values. Returns (row, start, end) arrays, row-major.
+  padded = numpy.zeros((edges.shape[0], edges.shape[1] + 2), dtype=numpy.int8)
+  padded[:, 1:-1] = edges
+  step = numpy.diff(padded, axis=1)
+  rows, starts = numpy.nonzero(step == 1)
+  _, ends = numpy.nonzero(step == -1)
+  return rows, starts, ends
+
+def writeGridLines(visited, lonEdges, latEdges, zoom, osmFilePath):
+  # Draws the outline of every unvisited square, merging the edges into the
+  # longest possible straight lines: one line per continuous run of edges
+  # along each grid line. An edge is drawn when the square on either side of
+  # it is unvisited, so the result looks the same as drawing every square
+  # separately, with a fraction of the nodes and ways.
+  # Ids ascend through the file, as splitter requires.
+  tagType = "squadrats" if zoom == 14 else "squadratinhos"
+  unvisited = ~visited
+  rowCount, colCount = unvisited.shape
+  # Horizontal edges: hEdges[b, c] is the edge on grid line b (latEdges[b])
+  # along the top of square row b, column c.
+  hEdges = numpy.zeros((rowCount + 1, colCount), dtype=bool)
+  hEdges[:-1] |= unvisited
+  hEdges[1:] |= unvisited
+  # Vertical edges: vEdges[b, r] is the edge on grid line b (lonEdges[b])
+  # along the left of square column b, row r.
+  vEdges = numpy.zeros((colCount + 1, rowCount), dtype=bool)
+  vEdges[:-1] |= unvisited.T
+  vEdges[1:] |= unvisited.T
+  del unvisited
+  hLine, hStart, hEnd = runs(hEdges)
+  del hEdges
+  vLine, vStart, vEnd = runs(vEdges)
+  del vEdges
+  count = len(hLine) + len(vLine)
+  nodeBase = -4306537 - 2 * count
+  wayBase = -807654 - count
+  lonText = [str(v) for v in lonEdges]
+  latText = [str(v) for v in latEdges]
+  with open(osmFilePath, "w") as f:
     f.write("<?xml version='1.0' encoding='UTF-8'?>\n")
     f.write("<osm version='0.6' upload='false' generator='JOSM'>\n")
-    for x in nodes:
-      f.write("  <node id='" + str(x[0]) + "' lat='" + str(x[1]) + "' lon='" + str(x[2]) + "' />\n")
-    for x in ways:
-      f.write("  <way id='" + str(x[0]) + "'>\n")
-      for y in x[1:]:
-        f.write("    <nd ref='" + str(y) + "' />\n")
-      if zoom == 14:
-        f.write("    <tag k='type' v='squadrats' />\n  </way>\n")
-      elif zoom == 17:
-        f.write("    <tag k='type' v='squadratinhos' />\n  </way>\n")
+    n = nodeBase
+    lines = []
+    for b, c0, c1 in zip(hLine.tolist(), hStart.tolist(), hEnd.tolist()):
+      lat = latText[b]
+      lines.append("  <node id='" + str(n) + "' lat='" + lat + "' lon='" + lonText[c0] + "' />\n"
+                   "  <node id='" + str(n + 1) + "' lat='" + lat + "' lon='" + lonText[c1] + "' />\n")
+      n += 2
+    for b, r0, r1 in zip(vLine.tolist(), vStart.tolist(), vEnd.tolist()):
+      lon = lonText[b]
+      lines.append("  <node id='" + str(n) + "' lat='" + latText[r0] + "' lon='" + lon + "' />\n"
+                   "  <node id='" + str(n + 1) + "' lat='" + latText[r1] + "' lon='" + lon + "' />\n")
+      n += 2
+    f.write("".join(lines))
+    lines = []
+    for k in range(count):
+      n = nodeBase + 2 * k
+      lines.append("  <way id='" + str(wayBase + k) + "'>\n"
+                   "    <nd ref='" + str(n) + "' />\n"
+                   "    <nd ref='" + str(n + 1) + "' />\n"
+                   "    <tag k='type' v='" + tagType + "' />\n  </way>\n")
+    f.write("".join(lines))
     f.write("</osm>\n")
-  return
+  return count
 
 def readMapName():
   with open(logFilePath + "mapName.txt", "r") as f:
@@ -171,7 +213,7 @@ def writeMkgmapStyleTyp(lineWeight, lineColor, script_dir, zoom):
     file.write(data_to_write)
   return
 
-def osm2img():
+def osm2img(nodeCount):
   # Create output dir
   dateNow = datetime.datetime.now()
   dir = dateNow.strftime("%Y%m%d")
@@ -203,11 +245,26 @@ def osm2img():
   mkgmap_config_path = "--read-config=" + str(missing_squadrats_dir) + "config.txt"
   mkgmap_typ_path = str(missing_squadrats_dir) + "sq.txt"
   mkgmap_style_path = "--style-file=" + str(missing_squadrats_dir) + "mkgmap.style"
-  mkgmap_input = "--input-file=" + str(abs_osmfile_path)
 
-  print(["java", "-ea", "-jar", abs_mkgmapfile_path, "--transparent", "--gmapsupp", mkgmap_family_id, mkgmap_mapname, mkgmap_overview_mapnumber, mkgmap_style_path, mkgmap_description, mkgmap_input, mkgmap_output_path, mkgmap_typ_path])
-# subprocess.run(["java", "-ea", "-jar", abs_mkgmapfile_path, mkgmap_config_path, mkgmap_family_id, mkgmap_mapname, mkgmap_overview_mapnumber, mkgmap_style_path, mkgmap_typ_path, mkgmap_description, mkgmap_input, mkgmap_inputgrid, mkgmap_output_path])
-  subprocess.run(["java", "-ea", "-jar", abs_mkgmapfile_path, "--transparent", "--gmapsupp", mkgmap_family_id, mkgmap_mapname, mkgmap_overview_mapnumber, mkgmap_style_path, mkgmap_description, mkgmap_input, mkgmap_output_path, mkgmap_typ_path])
+  # A single mkgmap tile has a size limit (16 MB RGN section), so a map with
+  # more nodes than fit in one tile is first split into several tiles. Tiles
+  # are numbered mapName, mapName+1, ... and mkgmap combines them into one
+  # gmapsupp.img. Smaller maps go to mkgmap directly as a single tile.
+  if nodeCount > MAX_TILE_NODES:
+    abs_splitterfile_path = Path(abs_dir_path).parent / "src" / "ext" / "splitter" / "splitter.jar"
+    splitter_cmd = ["java", JAVA_HEAP, "-jar", str(abs_splitterfile_path), "--max-nodes=" + str(MAX_TILE_NODES), "--mapid=" + str(mapName), "--output=pbf", "--output-dir=" + str(abs_dir_path), str(abs_osmfile_path)]
+    print(splitter_cmd)
+    subprocess.run(splitter_cmd, check=True)
+    tileFiles = sorted(str(p) for p in abs_dir_path.glob("[0-9]" * 8 + ".osm.pbf"))
+  else:
+    tileFiles = [str(abs_osmfile_path)]
+  print('Number of map tiles: ', len(tileFiles))
+
+  mkgmap_cmd = ["java", JAVA_HEAP, "-ea", "-jar", str(abs_mkgmapfile_path), "--transparent", "--gmapsupp", mkgmap_family_id, mkgmap_mapname, mkgmap_overview_mapnumber, mkgmap_style_path, mkgmap_description, mkgmap_output_path] + tileFiles + [mkgmap_typ_path]
+  print(mkgmap_cmd)
+  subprocess.run(mkgmap_cmd, check=True)
+  # Reserve every tile number used so the next map does not reuse them.
+  mapName += len(tileFiles) - 1
 # Rename map file
   old_name = abs_dir_path / "gmapsupp.img"
   new_name = abs_dir_path / new_name_file
@@ -262,17 +319,54 @@ def cleaning():
 
 # Arguments
 
+def fail(message):
+  sys.exit("Invalid argument: " + message)
+
+def parseCoordinate(value, name, limit):
+  try:
+    number = float(value)
+  except ValueError:
+    fail(name + " is not a number")
+  if not math.isfinite(number) or not -limit <= number <= limit:
+    fail(name + " must be between " + str(-limit) + " and " + str(limit))
+  return number
+
 arguments = sys.argv
 print(arguments)
+if len(arguments) != 10:
+  sys.exit("Usage: python3 missing_squadrats.py kml-file userID NWlon NWlat SElon SElat lineWeight lineColor zoom")
+
+# Values end up in file paths, file deletions and mkgmap input files, so
+# only accept strictly formatted values.
 kmlFile = arguments[1]
+if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,200}\.kml", kmlFile):
+  fail("kml-file must be a plain .kml file name inside the jobs directory")
 userName = arguments[2]
-NWlon = float(arguments[3]) # lon, ytile, col, index 1, ~25
-NWlat = float(arguments[4]) # lat, xtile, row, index 0, ~60
-SElon = float(arguments[5]) # lon, ytile, col, index 1, ~25
-SElat = float(arguments[6]) # lat, xtile, row, index 0, ~60
-lineWeight = arguments[7]
+if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", userName):
+  fail("userID may only contain letters, digits, '_' and '-'")
+NWlon = parseCoordinate(arguments[3], "NWlon", 180) # lon, ytile, col, index 1, ~25
+NWlat = parseCoordinate(arguments[4], "NWlat", 85.05) # lat, xtile, row, index 0, ~60
+SElon = parseCoordinate(arguments[5], "SElon", 180) # lon, ytile, col, index 1, ~25
+SElat = parseCoordinate(arguments[6], "SElat", 85.05) # lat, xtile, row, index 0, ~60
+if not (NWlon < SElon and NWlat > SElat):
+  fail("NW corner must be north-west of the SE corner")
+if not re.fullmatch(r"[0-9]{1,2}", arguments[7]) or not 1 <= int(arguments[7]) <= 10:
+  fail("lineWeight must be an integer between 1 and 10")
+lineWeight = str(int(arguments[7]))
+if not re.fullmatch(r"[0-9A-Fa-f]{6}", arguments[8]):
+  fail("lineColor must be a 6 digit hex color without '#'")
 lineColor = "#" + arguments[8]
-zoom = float(arguments[9])
+if arguments[9] not in ("14", "17"):
+  fail("zoom must be 14 or 17")
+zoom = int(arguments[9])
+
+# Limit the map size so a single job cannot exhaust the server's memory
+# (roughly 1.2 KB of Python memory per square, plus mkgmap).
+maxSquares = 1500000
+cornerNW = deg2num(NWlat, NWlon, zoom)
+cornerSE = deg2num(SElat, SElon, zoom)
+if (cornerSE[0] - cornerNW[0]) * (cornerSE[1] - cornerNW[1]) > maxSquares:
+  fail("map area has more than " + str(maxSquares) + " squares")
 # squadratinhosLineWidth = "4"
 # squadratinhosColor = "#44a832"
 
@@ -286,13 +380,6 @@ missing_squadrats_dir = script_dir
 kmlFilePath = missing_squadrats_dir + '../../jobs/missing_squadrats/' + kmlFile
 # kmlFilePath = kmlFile
 print('KML file: ', kmlFile, '<BR>\r\n')
-
-nodes = []
-ways = []
-boundaries = []
-interior = []
-nodeID = -4306537
-wayID = -807654
 
 tic = time.perf_counter()
 
@@ -308,30 +395,28 @@ data = readKmlFile(kmlFilePath)
 
 print('Time after bounding box test: ', time.perf_counter() - tic, ' seconds<BR>\r\n')
 
-# Create a grid of tile centerpoints for the map area
-gridPoints = createGridPoints(gridNW, gridSE, zoom)
+# Calculate square edges and centres for the map area
+lonEdges, latEdges, lonCenters, latCenters = gridAxes(gridNW, gridSE, zoom)
 
-print('Time after grid creation: ', time.perf_counter() - tic, ' seconds<BR>\r\n')
-
-# Remove visited tile centerpoints
-tilePoints = processGrid(data, gridPoints)
-
-# Create a list of nodes and ways from the unvisited tile centerpoints
-nodes, ways = points2lines(tilePoints, nodeID, wayID)
+# Flag the squares whose centre is inside a visited area
+visited = markVisited(readPolygons(data), lonCenters, latCenters)
+del data
 
 print('Time before osm write: ', time.perf_counter() - tic, ' seconds<BR>\r\n')
 
 # Create mkgmap mkgmap.style and typ.txt
 writeMkgmapStyleTyp(lineWeight, lineColor, script_dir, zoom)
 
-# Create an osm file
-shapely2osm(nodes, ways, zoom)
+# Create an osm file with the outlines of the unvisited squares
+print('Unvisited squares: ', visited.size - int(numpy.count_nonzero(visited)))
+lineCount = writeGridLines(visited, lonEdges, latEdges, zoom, "newsquadrats.osm")
+print('Grid lines: ', lineCount)
 
 print('Time after osm write: ', time.perf_counter() - tic, ' seconds<BR>\r\n')
 print('Number of tiles: ', (gridSE[1] - gridNW[1]) *  (gridSE[0] - gridNW[0]))
 
 # Create an img file from the osm file
-mapName = osm2img()
+mapName = osm2img(2 * lineCount)
 
 # Remove temporary files
 # https://www.geeksforgeeks.org/delete-a-directory-or-file-using-python/
