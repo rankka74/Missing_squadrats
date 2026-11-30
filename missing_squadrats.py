@@ -22,6 +22,9 @@ import subprocess
 # towards a quarter of the machine's memory.
 JAVA_HEAP = "-Xmx256m"
 
+# Maps with more nodes than this are split into several mkgmap tiles.
+MAX_TILE_NODES = 800000
+
 # https://wiki.openstreetmap.org/wiki/Slippy_map_tilenames
 def deg2num(lat_deg, lon_deg, zoom):
   lat_rad = math.radians(lat_deg)
@@ -105,42 +108,70 @@ def markVisited(polygons, lonCenters, latCenters):
     visited[r0:r1, c0:c1] |= shapely.intersects_xy(polygon, lonGrid, latGrid)
   return visited
 
-def writeOsm(visited, lonEdges, latEdges, zoom, osmFilePath):
-  # Streams one closed way (4 nodes) per unvisited square straight to the osm
-  # file. Ids ascend through the file, as splitter requires.
+def runs(edges):
+  # For each row of a boolean array, the [start, end) column ranges of
+  # consecutive True values. Returns (row, start, end) arrays, row-major.
+  padded = numpy.zeros((edges.shape[0], edges.shape[1] + 2), dtype=numpy.int8)
+  padded[:, 1:-1] = edges
+  step = numpy.diff(padded, axis=1)
+  rows, starts = numpy.nonzero(step == 1)
+  _, ends = numpy.nonzero(step == -1)
+  return rows, starts, ends
+
+def writeGridLines(visited, lonEdges, latEdges, zoom, osmFilePath):
+  # Draws the outline of every unvisited square, merging the edges into the
+  # longest possible straight lines: one line per continuous run of edges
+  # along each grid line. An edge is drawn when the square on either side of
+  # it is unvisited, so the result looks the same as drawing every square
+  # separately, with a fraction of the nodes and ways.
+  # Ids ascend through the file, as splitter requires.
   tagType = "squadrats" if zoom == 14 else "squadratinhos"
-  count = visited.size - int(numpy.count_nonzero(visited))
-  nodeBase = -4306537 - 4 * count
+  unvisited = ~visited
+  rowCount, colCount = unvisited.shape
+  # Horizontal edges: hEdges[b, c] is the edge on grid line b (latEdges[b])
+  # along the top of square row b, column c.
+  hEdges = numpy.zeros((rowCount + 1, colCount), dtype=bool)
+  hEdges[:-1] |= unvisited
+  hEdges[1:] |= unvisited
+  # Vertical edges: vEdges[b, r] is the edge on grid line b (lonEdges[b])
+  # along the left of square column b, row r.
+  vEdges = numpy.zeros((colCount + 1, rowCount), dtype=bool)
+  vEdges[:-1] |= unvisited.T
+  vEdges[1:] |= unvisited.T
+  del unvisited
+  hLine, hStart, hEnd = runs(hEdges)
+  del hEdges
+  vLine, vStart, vEnd = runs(vEdges)
+  del vEdges
+  count = len(hLine) + len(vLine)
+  nodeBase = -4306537 - 2 * count
   wayBase = -807654 - count
   lonText = [str(v) for v in lonEdges]
   latText = [str(v) for v in latEdges]
   with open(osmFilePath, "w") as f:
     f.write("<?xml version='1.0' encoding='UTF-8'?>\n")
     f.write("<osm version='0.6' upload='false' generator='JOSM'>\n")
-    k = 0
-    for row in range(visited.shape[0]):
-      north = latText[row]
-      south = latText[row + 1]
-      lines = []
-      for col in numpy.flatnonzero(~visited[row]):
-        west = lonText[col]
-        east = lonText[col + 1]
-        n = nodeBase + 4 * k
-        lines.append("  <node id='" + str(n) + "' lat='" + north + "' lon='" + west + "' />\n"
-                     "  <node id='" + str(n + 1) + "' lat='" + south + "' lon='" + west + "' />\n"
-                     "  <node id='" + str(n + 2) + "' lat='" + south + "' lon='" + east + "' />\n"
-                     "  <node id='" + str(n + 3) + "' lat='" + north + "' lon='" + east + "' />\n")
-        k += 1
-      f.write("".join(lines))
+    n = nodeBase
+    lines = []
+    for b, c0, c1 in zip(hLine.tolist(), hStart.tolist(), hEnd.tolist()):
+      lat = latText[b]
+      lines.append("  <node id='" + str(n) + "' lat='" + lat + "' lon='" + lonText[c0] + "' />\n"
+                   "  <node id='" + str(n + 1) + "' lat='" + lat + "' lon='" + lonText[c1] + "' />\n")
+      n += 2
+    for b, r0, r1 in zip(vLine.tolist(), vStart.tolist(), vEnd.tolist()):
+      lon = lonText[b]
+      lines.append("  <node id='" + str(n) + "' lat='" + latText[r0] + "' lon='" + lon + "' />\n"
+                   "  <node id='" + str(n + 1) + "' lat='" + latText[r1] + "' lon='" + lon + "' />\n")
+      n += 2
+    f.write("".join(lines))
+    lines = []
     for k in range(count):
-      n = nodeBase + 4 * k
-      f.write("  <way id='" + str(wayBase + k) + "'>\n"
-              "    <nd ref='" + str(n) + "' />\n"
-              "    <nd ref='" + str(n + 1) + "' />\n"
-              "    <nd ref='" + str(n + 2) + "' />\n"
-              "    <nd ref='" + str(n + 3) + "' />\n"
-              "    <nd ref='" + str(n) + "' />\n"
-              "    <tag k='type' v='" + tagType + "' />\n  </way>\n")
+      n = nodeBase + 2 * k
+      lines.append("  <way id='" + str(wayBase + k) + "'>\n"
+                   "    <nd ref='" + str(n) + "' />\n"
+                   "    <nd ref='" + str(n + 1) + "' />\n"
+                   "    <tag k='type' v='" + tagType + "' />\n  </way>\n")
+    f.write("".join(lines))
     f.write("</osm>\n")
   return count
 
@@ -182,7 +213,7 @@ def writeMkgmapStyleTyp(lineWeight, lineColor, script_dir, zoom):
     file.write(data_to_write)
   return
 
-def osm2img():
+def osm2img(nodeCount):
   # Create output dir
   dateNow = datetime.datetime.now()
   dir = dateNow.strftime("%Y%m%d")
@@ -215,14 +246,18 @@ def osm2img():
   mkgmap_typ_path = str(missing_squadrats_dir) + "sq.txt"
   mkgmap_style_path = "--style-file=" + str(missing_squadrats_dir) + "mkgmap.style"
 
-  # A single mkgmap tile can hold only ~350k squares (16 MB RGN section limit),
-  # so split the osm file into several tiles first. Tiles are numbered
-  # mapName, mapName+1, ... and mkgmap combines them into one gmapsupp.img.
-  abs_splitterfile_path = Path(abs_dir_path).parent / "src" / "ext" / "splitter" / "splitter.jar"
-  splitter_cmd = ["java", JAVA_HEAP, "-jar", str(abs_splitterfile_path), "--max-nodes=800000", "--mapid=" + str(mapName), "--output=pbf", "--output-dir=" + str(abs_dir_path), str(abs_osmfile_path)]
-  print(splitter_cmd)
-  subprocess.run(splitter_cmd, check=True)
-  tileFiles = sorted(str(p) for p in abs_dir_path.glob("[0-9]" * 8 + ".osm.pbf"))
+  # A single mkgmap tile has a size limit (16 MB RGN section), so a map with
+  # more nodes than fit in one tile is first split into several tiles. Tiles
+  # are numbered mapName, mapName+1, ... and mkgmap combines them into one
+  # gmapsupp.img. Smaller maps go to mkgmap directly as a single tile.
+  if nodeCount > MAX_TILE_NODES:
+    abs_splitterfile_path = Path(abs_dir_path).parent / "src" / "ext" / "splitter" / "splitter.jar"
+    splitter_cmd = ["java", JAVA_HEAP, "-jar", str(abs_splitterfile_path), "--max-nodes=" + str(MAX_TILE_NODES), "--mapid=" + str(mapName), "--output=pbf", "--output-dir=" + str(abs_dir_path), str(abs_osmfile_path)]
+    print(splitter_cmd)
+    subprocess.run(splitter_cmd, check=True)
+    tileFiles = sorted(str(p) for p in abs_dir_path.glob("[0-9]" * 8 + ".osm.pbf"))
+  else:
+    tileFiles = [str(abs_osmfile_path)]
   print('Number of map tiles: ', len(tileFiles))
 
   mkgmap_cmd = ["java", JAVA_HEAP, "-ea", "-jar", str(abs_mkgmapfile_path), "--transparent", "--gmapsupp", mkgmap_family_id, mkgmap_mapname, mkgmap_overview_mapnumber, mkgmap_style_path, mkgmap_description, mkgmap_output_path] + tileFiles + [mkgmap_typ_path]
@@ -372,15 +407,16 @@ print('Time before osm write: ', time.perf_counter() - tic, ' seconds<BR>\r\n')
 # Create mkgmap mkgmap.style and typ.txt
 writeMkgmapStyleTyp(lineWeight, lineColor, script_dir, zoom)
 
-# Create an osm file with a square for every unvisited square
-unvisitedCount = writeOsm(visited, lonEdges, latEdges, zoom, "newsquadrats.osm")
-print('Unvisited squares: ', unvisitedCount)
+# Create an osm file with the outlines of the unvisited squares
+print('Unvisited squares: ', visited.size - int(numpy.count_nonzero(visited)))
+lineCount = writeGridLines(visited, lonEdges, latEdges, zoom, "newsquadrats.osm")
+print('Grid lines: ', lineCount)
 
 print('Time after osm write: ', time.perf_counter() - tic, ' seconds<BR>\r\n')
 print('Number of tiles: ', (gridSE[1] - gridNW[1]) *  (gridSE[0] - gridNW[0]))
 
 # Create an img file from the osm file
-mapName = osm2img()
+mapName = osm2img(2 * lineCount)
 
 # Remove temporary files
 # https://www.geeksforgeeks.org/delete-a-directory-or-file-using-python/
