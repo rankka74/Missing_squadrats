@@ -4,16 +4,20 @@
 # 350k 14s python3 missing_squadrats.py squadrats-2026-02-01.kml Olli 23.915899293552584 60.620612278297 26.103576753669447 60.02911120290123
 # 1050k 14s python3 missing_squadrats.py squadrats-2026-02-01.kml Olli 23.18334864383624 60.89758612807452 26.992316334266196 59.869643254202145
 # 2101k 14s python3 missing_squadrats.py squadrats-2026-02-01.kml Olli 22.392745132218305 61.10414236956497 27.779438898665266 59.6502656664513
+# ./python3/venv/bin/python3 sites/oranta.kapsi.fi/src/missing_squadrats/beta/missing_squadrats.py 2026-08-02-Olli-corr.kml Olli-corr 24.597015380859 60.303144396155 25.241775512695 60.123039487457 4 000000 17 corridor
 
 import sys
 import os
 import time
 import math
-from shapely.geometry import Point, Polygon, LineString, MultiLineString, MultiPoint
+from shapely.geometry import Point, Polygon, LineString, MultiLineString, MultiPoint, mapping, box
+from shapely.ops import transform
+from pyproj import Transformer
 import datetime
 from pathlib import Path
 import shutil
 import subprocess
+import gpxpy
 
 # https://wiki.openstreetmap.org/wiki/Slippy_map_tilenames
 def deg2num(lat_deg, lon_deg, zoom):
@@ -31,6 +35,14 @@ def num2deg(xtile, ytile, zoom):
   lat_rad = math.atan(math.sinh(math.pi * (1 - 2 * ytile / n)))
   lat_deg = math.degrees(lat_rad)
   return (lat_deg, lon_deg)
+
+def tile_center(x, y, z):
+  lat1, lon1 = num2deg(x, y, z)
+  lat2, lon2 = num2deg(x + 1, y + 1, z)
+  return (
+    (lon1 + lon2) / 2,
+    (lat1 + lat2) / 2
+  )
 
 def readKmlFile(kmlFilePath):
   with open(kmlFilePath) as f:
@@ -50,10 +62,15 @@ def createGridPoints(gridNW, gridSE, zoom):
   gridPoints = MultiPoint(gridPoints)
   return gridPoints
 
-def processGrid(data, gridPoints):
+def processGrid(data, gridPoints, zoom):
   crossing = 0
   data = data[0].split("<MultiGeometry>")[1].split("</MultiGeometry>")[0] # Crop the data
   polygonList = data.split("</Polygon><Polygon>") # Split data into polygons
+  NWlat = gridPoints.bounds[0]
+  SElon = gridPoints.bounds[1]
+  SElat = gridPoints.bounds[2]
+  NWlon = gridPoints.bounds[3]
+  print('SElat: ', SElat, ' SElon: ', SElon)
   for x in polygonList:
     boundaryCoords = []
     interior = []
@@ -95,6 +112,89 @@ def processGrid(data, gridPoints):
       crossing = 0
   crossing = 0
   return gridPoints
+
+def corridor(zoom, gpxFilePath, corridorBuffer):
+  # Read GPX
+  with open(gpxFilePath, "r", encoding="utf-8") as f:
+    gpx = gpxpy.parse(f)
+
+  # Collect all track points
+  coords = []
+
+  for track in gpx.tracks:
+    for segment in track.segments:
+      for point in segment.points:
+        coords.append((point.longitude, point.latitude))
+
+  # Create LineString in WGS84
+  line_wgs84 = LineString(coords)
+
+  # Determine suitable UTM zone
+  lon, lat = coords[0]
+
+  utm_zone = int((lon + 180) / 6) + 1
+
+  if lat >= 0:
+    epsg = 32600 + utm_zone   # Northern hemisphere
+  else:
+    epsg = 32700 + utm_zone   # Southern hemisphere
+
+  print("Using EPSG:", epsg)
+
+  # Transform WGS84 -> UTM
+  to_utm = Transformer.from_crs(
+    "EPSG:4326",
+    f"EPSG:{epsg}",
+    always_xy=True
+  )
+
+  line_utm = transform(to_utm.transform, line_wgs84)
+
+  # Create buffer
+  corridor_utm = line_utm.buffer(corridorBuffer)
+
+  # Transform back to WGS84
+  to_wgs84 = Transformer.from_crs(
+    f"EPSG:{epsg}",
+    "EPSG:4326",
+    always_xy=True
+  )
+
+  corridor_wgs84 = transform(to_wgs84.transform, corridor_utm)
+
+  tiles = []
+  tilesToTest = []
+  lon, lat = coords[0]
+  tilesToTest.append((deg2num(lat, lon, zoom)))
+
+  i = 1
+  numberOfTiles = 0
+  while i == 1:
+    x, y = tilesToTest[0]
+    tiles.append(num2deg(x, y, zoom))
+    if corridor_wgs84.contains(Point(tile_center(x-1, y, zoom))):
+      if not (num2deg(x-1, y, zoom)) in tiles[-100:]:
+        if not (x-1, y) in tilesToTest:
+          tilesToTest.append((x-1, y))
+    if corridor_wgs84.contains(Point(tile_center(x+1, y, zoom))):
+      if not (num2deg(x+1, y, zoom)) in tiles[-100:]:
+        if not (x+1, y) in tilesToTest:
+          tilesToTest.append((x+1, y))
+    if corridor_wgs84.contains(Point(tile_center(x, y+1, zoom))):
+      if not (num2deg(x, y+1, zoom)) in tiles[-100:]:
+        if not (x, y+1) in tilesToTest:
+          tilesToTest.append((x, y+1))
+    if corridor_wgs84.contains(Point(tile_center(x, y-1, zoom))):
+      if not (num2deg(x, y-1, zoom)) in tiles[-100:]:
+        if not (x, y-1) in tilesToTest:
+          tilesToTest.append((x, y-1))
+    del tilesToTest[0]
+    print(len(tilesToTest))
+    if len(tilesToTest) == 0:
+      i = 0
+    # numberOfTiles += 1
+  print(MultiPoint(tiles))
+  return MultiPoint(tiles)
 
 def points2lines(tilePoints, nodeID, wayID):
   for x in tilePoints.geoms:
@@ -230,6 +330,7 @@ def cleaning():
   dateNow = datetime.datetime.now()
   dateDir = dateNow.strftime("%Y%m%d")
   dateDirPath = os.path.join(baseDir, dateDir)
+  """
   if os.path.exists(dateDirPath):
     files = os.listdir(dateDirPath)
     print("\n".join(files))
@@ -238,6 +339,7 @@ def cleaning():
       if os.path.isfile(filePath):
         os.remove(filePath)
     os.rmdir(dateDirPath)
+  """
   fileToRemove = os.path.join(baseDir, "jobs", "missing_squadrats", "inProcess")
   print("File to removed: " + fileToRemove)
   if os.path.exists(fileToRemove):
@@ -273,6 +375,7 @@ SElat = float(arguments[6]) # lat, xtile, row, index 0, ~60
 lineWeight = arguments[7]
 lineColor = "#" + arguments[8]
 zoom = float(arguments[9])
+tileArea = arguments[10]
 # squadratinhosLineWidth = "4"
 # squadratinhosColor = "#44a832"
 
@@ -285,7 +388,12 @@ script_dir = os.path.dirname(__file__) + "/" #<-- absolute dir the script is in
 missing_squadrats_dir = script_dir
 kmlFilePath = missing_squadrats_dir + '../../jobs/missing_squadrats/' + kmlFile
 # kmlFilePath = kmlFile
+print('tileArea variable: ', tileArea, '<BR>\r\n')
 print('KML file: ', kmlFile, '<BR>\r\n')
+if tileArea == 'corridor':
+  gpxFile = kmlFile.replace(".kml", ".gpx")
+  gpxFilePath = missing_squadrats_dir + '../../jobs/missing_squadrats/' + gpxFile
+  print('GPX file: ', gpxFilePath, '<BR>\r\n')
 
 nodes = []
 ways = []
@@ -308,13 +416,21 @@ data = readKmlFile(kmlFilePath)
 
 print('Time after bounding box test: ', time.perf_counter() - tic, ' seconds<BR>\r\n')
 
-# Create a grid of tile centerpoints for the map area
-gridPoints = createGridPoints(gridNW, gridSE, zoom)
+if tileArea == 'maparea':
+  # Create a grid of tile centerpoints for the map area
+  gridPoints = createGridPoints(gridNW, gridSE, zoom)
 
-print('Time after grid creation: ', time.perf_counter() - tic, ' seconds<BR>\r\n')
+  print('Time after grid creation: ', time.perf_counter() - tic, ' seconds<BR>\r\n')
+
+elif tileArea == 'corridor':
+  if zoom == 14:
+    corridorBuffer = 4000
+  elif zoom == 17:
+    corridorBuffer = 500
+  gridPoints = corridor(zoom, gpxFilePath, corridorBuffer)
 
 # Remove visited tile centerpoints
-tilePoints = processGrid(data, gridPoints)
+tilePoints = processGrid(data, gridPoints, zoom)
 
 # Create a list of nodes and ways from the unvisited tile centerpoints
 nodes, ways = points2lines(tilePoints, nodeID, wayID)

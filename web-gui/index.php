@@ -30,6 +30,14 @@
   <input type="text" id="name" name="name" required><br>
   Select kml-file to upload:
   <input type="file" name="fileToUpload" id="fileToUpload" required><br>
+  <input type="radio" id="maparea" name="area" value="maparea" checked>
+  <label for="maparea">Map area</label><br>
+  <input type="radio" id="corridor" name="area" value="corridor">
+  <label for="corridor">Corridor</label><br>
+  <div id="fileSection">
+    Select gpx-routefile to upload:
+    <input type="file" name="routeFileToUpload" id="routeFileToUpload"><br>
+  </div>
   Coordinates NW lon
   <input type="text" id="NWlon" name="NWlon" value="22.1">
   NW lat
@@ -46,7 +54,7 @@
   Line color
   <input type="color" id="lineColor" name="lineColor" value="#853A3A">
   Line weight
-  <input type="number" id="lineWeight" name="lineWeight" min="1" max="10" value="5"><br>
+  <input type="number" id="lineWeight" name="lineWeight" min="1" max="20" value="5"><br>
   <input type="submit" id="submitButton" value="Upload kml file" name="submit">
   <input type="checkbox" id="cookie" name="cookie" value="cookie">
   <label for="cookie"> Save map properties into a cookie</label><br>
@@ -284,6 +292,7 @@ L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
 
 let placemarkLayers = {};
 let currentDisplay = null;
+let gpxLayer = null;
 
 const selector = document.getElementById('zoomLevel');
 
@@ -339,6 +348,52 @@ document.getElementById('fileToUpload').addEventListener('change', e => {
     reader.readAsText(file);
 });
 
+document.getElementById("routeFileToUpload").addEventListener("change", e => {
+
+    const file = e.target.files[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+
+    reader.onload = function(evt) {
+
+        if (gpxLayer) {
+            map.removeLayer(gpxLayer);
+        }
+
+        const blob = new Blob(
+            [evt.target.result],
+            { type: "application/gpx+xml" }
+        );
+
+        const url = URL.createObjectURL(blob);
+
+        gpxLayer = omnivore.gpx(url);
+
+        gpxLayer.on("ready", function() {
+
+            gpxLayer.setStyle({
+                color: "#d40000",
+                weight: 5,
+                opacity: 1.0
+            });
+
+            gpxLayer.addTo(map);
+
+            URL.revokeObjectURL(url);
+        });
+
+        gpxLayer.on("error", function(e) {
+            console.error(e);
+            alert("Could not load GPX file.");
+        });
+
+    };
+
+    reader.readAsText(file);
+
+});
+
 var tiles = countTiles();
 updateForm();
 document.getElementById("tilesNumber").innerHTML = tiles;
@@ -382,6 +437,25 @@ select.addEventListener('input', function (event) {
 
 });
 
+const maparea = document.getElementById("maparea");
+const corridor = document.getElementById("corridor");
+const routeFileToUpload = document.getElementById("routeFileToUpload");
+const fileSection = document.getElementById("fileSection");
+
+function updateFileField() {
+    const show = corridor.checked;
+    routeFileToUpload.disabled = !show;
+    fileSection.style.display = show ? "block" : "none";
+}
+
+// Run once when the page loads
+updateFileField();
+
+// Monitor changes
+maparea.addEventListener("change", updateFileField);
+corridor.addEventListener("change", updateFileField);
+selector.addEventListener("change", updateDisplay);
+
 function updateDisplay() {
 
     if (currentDisplay) {
@@ -403,10 +477,14 @@ function updateDisplay() {
     });
 
     currentDisplay.addTo(map);
-
+    let bounds = gpxLayer.getBounds();
+    if (bounds.isValid()) {
+        map.fitBounds(bounds);
+    }
+    if (gpxLayer) {
+        gpxLayer.bringToFront();
+    }
 }
-
-selector.addEventListener("change", updateDisplay);
 
 function updateForm() {
   var bounds = map.getBounds();

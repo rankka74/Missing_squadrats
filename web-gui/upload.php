@@ -50,6 +50,7 @@ $lineColor = str_replace("#", "", clean($_POST['lineColor'] ?? '5853A3A'));
 $zoomLevel = (int) $_POST['zoomLevel'] ?? 14;
 $target_dir = "../../jobs/missing_squadrats/";
 $fileName = date('Y-m-d') . '-' . $userName;
+$tileArea = $_POST['area'];
 
 if (!ctype_xdigit($lineColor)) {
   die('Invalid lineColor');
@@ -65,6 +66,10 @@ if (!in_array($zoomLevel, [14, 17])) {
 
 if (!$NWlon || !$NWlat || !$SElon || !$SElat) {
   die('Invalid coordinates.');
+}
+
+if (!in_array($tileArea, ["maparea", "corridor"])) {
+  die('Invalid tileArea: ' .  $tileArea . ' Must be mapArea or corridor.');
 }
 
 # echo "Name: " . $userName . "<BR>\r\n";
@@ -95,6 +100,16 @@ if (!empty($_POST['cookie'])) {
   setcookie("MissingSquadrats", json_encode($cookieValues), time() + (86400 * 30)); // 86400 = 1 day
 }
 
+if ($tileArea == "corridor") {
+  $tmpGpxName = $_FILES['routeFileToUpload']['tmp_name'] ?? NULL;
+  if (move_uploaded_file($tmpGpxName, $target_dir . $fileName . '.gpx')) {
+	  echo "The file ". $fileName . " has been uploaded.<BR>\r\n";
+  } else {
+		echo "Sorry, there was an error uploading your file.<BR>\r\n";
+    exit;
+  }
+}
+
 ?>
 <!DOCTYPE html>
 <html>
@@ -111,10 +126,10 @@ if (!empty($_POST['cookie'])) {
 
 #echo "OSM file name: " . $target_file . "<BR>\r\n";
 if (move_uploaded_file($tmpName, $target_dir . $fileName . '.kml')) {
-	echo "The file ". $fileName . " has been uploaded.<BR>\r\n";
+  echo "The file ". $fileName . " has been uploaded.<BR>\r\n";
 } else {
-		echo "Sorry, there was an error uploading your file.<BR>\r\n";
-    exit;
+  echo "Sorry, there was an error uploading your file.<BR>\r\n";
+  exit;
 }
 
 $job = implode(',', [
@@ -127,6 +142,7 @@ $job = implode(',', [
   'lineWeight' => $lineWeight,
   'lineColor' => $lineColor,
   'zoomLevel' => $zoomLevel,
+  'tileArea' => $tileArea,
 ]);
 file_put_contents($target_dir . $fileName . '.csv', $job);
 ?>
