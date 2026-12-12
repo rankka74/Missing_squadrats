@@ -23,7 +23,10 @@ import subprocess
 JAVA_HEAP = "-Xmx256m"
 
 # Maps with more nodes than this are split into several mkgmap tiles.
-MAX_TILE_NODES = 800000
+# One mkgmap tile fails (AssertionError: 65536) at about 600000 nodes, and
+# sooner when the map is wide, because long lines are cut into more pieces.
+# 400000 leaves a safety margin.
+MAX_TILE_NODES = 400000
 
 # https://wiki.openstreetmap.org/wiki/Slippy_map_tilenames
 def deg2num(lat_deg, lon_deg, zoom):
