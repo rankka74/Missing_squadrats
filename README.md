@@ -3,27 +3,33 @@ Create a Garmin compatible map image from the [Squadrats.com](http://www.squadra
 
 # Getting Started
 ## Prerequisites
-You need a working python installation to run the script.
+| Tool | Version | Used for |
+|---|---|---|
+| [Python](https://www.python.org/) | 3.8 or newer | Running the script |
+| [numpy](https://numpy.org/) | any recent | Python library: grid calculations |
+| [shapely](https://shapely.readthedocs.io/) | 2.0 or newer | Python library: finding visited squares |
+| Java | 8 or newer, any runtime (e.g. OpenJDK from your Linux distribution) | Running mkgmap and splitter |
+| [mkgmap](https://www.mkgmap.org.uk/download/mkgmap.html) | r4924 tested | Creating the Garmin map |
+| [splitter](https://www.mkgmap.org.uk/download/splitter.html) | r654 tested | Splitting big maps into several tiles |
+
+The web GUI also needs PHP, and `process_jobs.sh` needs bash and `flock`.
 
 ## Installation
 1. Clone the repo
 ```
 git clone https://github.com/rankka74/Missing_squadrats.git
 ```
-2. Install necessary python libraries eiter system wise or as a virtual environment
+2. Install the Python libraries, either system wide or in a virtual environment
 ```
-sys
-os
-time
-math
-shapely.geometry
-datetime
-pathlib
-shutil
-subprocess
+python3 -m venv venv
+venv/bin/pip install numpy shapely
 ```
-3. Modify path variables to match your system
-4. Download and uncompress [mkgmap](https://www.mkgmap.org.uk/)
+3. Download and uncompress [mkgmap](https://www.mkgmap.org.uk/download/mkgmap.html) and [splitter](https://www.mkgmap.org.uk/download/splitter.html) so that the jar files are at these paths, relative to the directory of `missing_squadrats.py`:
+```
+../ext/mkgmap-r4916/mkgmap.jar   (this folder name, whatever the mkgmap version)
+../ext/splitter/splitter.jar
+```
+4. Modify path variables to match your system
 
 # Usage
 ```
