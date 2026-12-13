@@ -180,7 +180,7 @@ Version: 20260510
 <script>
 
 // var version = 20250124;
-var maxNumberOfSquadrats = 200000;
+var maxNumberOfSquadrats = 1500000;
 var zoomLevel = document.getElementById("zoomLevel").value
 document.getElementById("maxNumberOfSquadrats").innerHTML = maxNumberOfSquadrats;
 
